@@ -2,9 +2,19 @@ import os
 import json
 import uuid
 import random
-import tempfile
 from functools import wraps
 from datetime import datetime, timedelta
+import time as _time
+
+# Vercel runs in UTC. Pin the process timezone so "today", task dates and the
+# study window all follow the student's local time (override with SYNORA_TZ).
+os.environ["TZ"] = os.environ.get("SYNORA_TZ", "Asia/Kolkata")
+try:
+    _time.tzset()
+except AttributeError:  # Windows has no tzset (local dev only)
+    pass
+
+ON_VERCEL = bool(os.environ.get("VERCEL"))
 
 try:
     import google.generativeai as genai
@@ -18,7 +28,7 @@ try:
 except ImportError:
     PYPDF2_AVAILABLE = False
 
-from flask import Flask, jsonify, redirect, render_template, request, session, url_for
+from flask import Flask, abort, jsonify, redirect, render_template, request, send_from_directory, session, url_for
 from flask_sqlalchemy import SQLAlchemy
 from sqlalchemy.ext.mutable import MutableList, MutableDict
 from sqlalchemy import func, distinct
@@ -27,18 +37,22 @@ from werkzeug.security import generate_password_hash, check_password_hash
 app = Flask(__name__)
 # SECURITY: always set SYNORA_SECRET to a long random value in production!
 # The fallback below is ONLY for local dev — never rely on it in a live deploy.
+if ON_VERCEL and not os.environ.get("SYNORA_SECRET"):
+    # A random per-instance secret logs everyone out (and hides their saved data)
+    # on every cold start, so refuse to boot instead of silently losing sessions.
+    raise RuntimeError("SYNORA_SECRET is not set. Add a long random value in Vercel > Settings > Environment Variables.")
 app.secret_key = os.environ.get("SYNORA_SECRET") or os.urandom(32).hex()
-if not os.environ.get("SYNORA_SECRET") and (os.environ.get("DATABASE_URL") or os.environ.get("VERCEL")):
-    print("WARNING: SYNORA_SECRET not set — sessions will break across cold starts. Set a long random value on Vercel!")
 # Session/cookie hardening
 app.config["SESSION_COOKIE_HTTPONLY"] = True
 app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
-# Secure cookies only over HTTPS. Enabled by default on Render (has DATABASE_URL / prod),
+# Secure cookies only over HTTPS. Enabled by default on Vercel / when DATABASE_URL is set,
 # disabled for local HTTP testing unless explicitly forced on.
-_is_prod = bool(os.environ.get("DATABASE_URL", "")) or os.environ.get("SYNORA_SECURE_COOKIES") == "1"
+_is_prod = ON_VERCEL or bool(os.environ.get("DATABASE_URL", "")) or os.environ.get("SYNORA_SECURE_COOKIES") == "1"
 app.config["SESSION_COOKIE_SECURE"] = _is_prod
-app.config["PERMANENT_SESSION_LIFETIME"] = timedelta(days=7)
-app.config["MAX_CONTENT_LENGTH"] = 16 * 1024 * 1024
+app.config["PERMANENT_SESSION_LIFETIME"] = timedelta(days=30)
+# Vercel functions reject request bodies over ~4.5 MB, so cap uploads below that there.
+MAX_UPLOAD_MB = 4 if ON_VERCEL else 16
+app.config["MAX_CONTENT_LENGTH"] = MAX_UPLOAD_MB * 1024 * 1024
 
 # ---------------------------------------------------------------------------
 # Lightweight in-memory rate limiter (IP-based + action-based) to protect
@@ -54,7 +68,8 @@ _ratelimit_buckets = {}  # key -> {"count": int, "window_start": epoch_seconds, 
 def _rate_key(*parts):
     # Use IP + route identity; fall back consistently so proxies that strip
     # REMOTE_ADDR don't all share one bucket.
-    ip = request.remote_addr or "unknown"
+    ip = (request.headers.get("X-Forwarded-For", "").split(",")[0].strip()
+          or request.remote_addr or "unknown")
     return "|".join([ip] + [str(p) for p in parts])
 
 
@@ -162,25 +177,43 @@ def _sanitize_media_urls(media_urls):
             valid.append({"type": mtype, "url": url})
     return valid
 
-# --- Database Config: Postgres on Render, SQLite locally ---
-db_url = os.environ.get("DATABASE_URL", "")
-if db_url and db_url.startswith("postgres://"):
-    db_url = db_url.replace("postgres://", "postgresql://", 1)
+# --- Database Config: Postgres (Neon / Supabase / Vercel Postgres) on Vercel, SQLite locally ---
+def _normalize_db_url(url):
+    """Accept any Postgres URL style (postgres://, postgresql://, +psycopg, +psycopg2)
+    and pick whichever driver is actually installed, so a driver mismatch can't crash startup."""
+    url = (url or "").strip().strip('"').strip("'")
+    rest = None
+    for prefix in ("postgres://", "postgresql://", "postgresql+psycopg://", "postgresql+psycopg2://"):
+        if url.startswith(prefix):
+            rest = url[len(prefix):]
+            break
+    if rest is None:
+        return url
+    try:
+        import psycopg2  # noqa: F401
+        return "postgresql+psycopg2://" + rest
+    except ImportError:
+        pass
+    try:
+        import psycopg  # noqa: F401
+        return "postgresql+psycopg://" + rest
+    except ImportError:
+        return "postgresql://" + rest
+
+
+db_url = _normalize_db_url(os.environ.get("DATABASE_URL", ""))
+if not db_url and ON_VERCEL:
+    # Vercel's filesystem is read-only/ephemeral: without Postgres nothing would be saved.
+    raise RuntimeError("DATABASE_URL is not set. Connect a Postgres database (Neon/Supabase/Vercel Postgres) in Vercel.")
 if not db_url:
-    # Local SQLite file in instance folder. Serverless filesystems are read-only
-    # and the ignored instance/ folder is absent in a fresh checkout, so use
-    # the writable temp directory there instead of failing at import time.
-    if os.environ.get("VERCEL"):
-        db_dir = tempfile.gettempdir()
-    else:
-        db_dir = app.instance_path
-        os.makedirs(db_dir, exist_ok=True)
-    db_url = "sqlite:///" + os.path.join(db_dir, "synora.db")
+    # local SQLite file in instance folder
+    os.makedirs(app.instance_path, exist_ok=True)
+    db_url = "sqlite:///" + os.path.join(app.instance_path, "synora.db")
 app.config["SQLALCHEMY_DATABASE_URI"] = db_url
 app.config["SQLALCHEMY_TRACK_MODIFICATIONS"] = False
 # Serverless (Vercel) tuning — short-lived function instances must not keep
 # persistent Postgres connection pools (prevents connection blow-up + stale conns).
-if os.environ.get("SYNORA_SERVERLESS") == "1":
+if ON_VERCEL or os.environ.get("SYNORA_SERVERLESS") == "1":
     from sqlalchemy.pool import NullPool
     app.config["SQLALCHEMY_ENGINE_OPTIONS"] = {
         "pool_pre_ping": True,
@@ -190,31 +223,16 @@ db = SQLAlchemy(app)
 
 # Gemini Configuration
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
-# The alias used previously is not available in every API version / project.
-# Keep a short candidate list and rotate when the API reports a missing model.
-GEMINI_MODEL_NAMES = [n for n in [
-    os.environ.get("GEMINI_MODEL", ""),
-    "gemini-flash-lite-latest",
-    "gemini-2.5-flash-lite",
-    "gemini-2.0-flash",
-    "gemini-1.5-flash",
-] if n]
-GEMINI_MODEL_INDEX = 0
-GEMINI_MODEL_LOCK = threading.Lock()
-# The AI planner is opt-in: the offline planner is fast and always works,
-# while model calls can hang or fail in restricted hosting environments.
-AI_PLANNER_ENABLED = os.environ.get("SYNORA_USE_AI_PLANNER", "0") == "1"
-if GEMINI_API_KEY and GEMINI_AVAILABLE and GEMINI_MODEL_NAMES:
+if GEMINI_API_KEY and GEMINI_AVAILABLE:
     genai.configure(api_key=GEMINI_API_KEY)
-    GEMINI_MODEL = genai.GenerativeModel(GEMINI_MODEL_NAMES[0])
+    GEMINI_MODEL = genai.GenerativeModel("gemini-flash-lite-latest")
 else:
     GEMINI_MODEL = None
 
 
 def _gemini_generate(prompt, attempts=3):
-    """Generate content with retry/backoff and model-name fallback."""
+    """Generate content with retry/backoff for transient errors (429/503)."""
     import time
-    global GEMINI_MODEL, GEMINI_MODEL_INDEX
     delay = 4
     last_err = None
     for i in range(attempts):
@@ -222,75 +240,13 @@ def _gemini_generate(prompt, attempts=3):
             return GEMINI_MODEL.generate_content(prompt)
         except Exception as e:
             msg = str(e)
-            lower = msg.lower()
-            if "not found" in lower or "404" in msg:
-                with GEMINI_MODEL_LOCK:
-                    if GEMINI_MODEL_INDEX < len(GEMINI_MODEL_NAMES) - 1:
-                        GEMINI_MODEL_INDEX += 1
-                        GEMINI_MODEL = genai.GenerativeModel(
-                            GEMINI_MODEL_NAMES[GEMINI_MODEL_INDEX]
-                        )
-                        continue
-            if "429" in msg or "503" in msg or "quota" in lower or "overloaded" in lower:
+            if "429" in msg or "503" in msg or "quota" in msg.lower() or "overloaded" in msg.lower():
                 last_err = e
                 time.sleep(delay)
                 delay *= 2
                 continue
             raise
     raise last_err
-
-
-def _clean_syllabus_topics(syllabus, exam, subject):
-    """Turn pasted/parsed syllabus lines into clean topic labels."""
-    topics = []
-    for raw in (syllabus or "").splitlines():
-        line = raw.strip()
-        line = _re.sub(r"^\s*(?:[-*\u2022]|\d+[.)]|[A-Za-z]\.)\s*", "", line).strip()
-        if len(line) < 3:
-            continue
-        topics.append(line[:120])
-    if subject:
-        focused = [t for t in topics if subject.lower() in t.lower()]
-        if len(focused) >= 2:
-            topics = focused
-    if not topics:
-        topics = [f"{subject or exam} core concepts"]
-    return topics[:200]
-
-
-def _build_offline_plan_days(topics, start_date, days, daily_hours):
-    """Deterministic day-wise plan used when Gemini is unavailable or fails."""
-    if not topics:
-        topics = ["Core concepts"]
-    total = max(60, min(480, int(daily_hours) * 60))
-    plan_days = []
-    count = len(topics)
-    for i in range(days):
-        day = start_date + timedelta(days=i)
-        if i > 0 and i % 7 == 6:
-            names = [
-                f"Revision: {topics[(i - 1) % count]}",
-                f"Practice problems: {topics[i % count]}",
-            ]
-            priorities = ["P3", "P2"]
-        else:
-            names = [topics[i % count]]
-            priorities = ["P1" if i % 3 == 0 else "P2"]
-            if total >= 180:
-                names.append(f"Practice: {topics[(i + 1) % count]}")
-                priorities.append("P2")
-        if len(names) == 1:
-            durations = [min(240, total)]
-        else:
-            first = min(240, int(total * 0.6))
-            durations = [first, min(240, max(30, total - first))]
-        tasks = [
-            {"name": names[j], "duration": durations[j], "priority": priorities[j]}
-            for j in range(len(names))
-        ]
-        plan_days.append({"date": day.isoformat(), "tasks": tasks})
-    return plan_days
-
 
 # ---------------------------------------------------------------------------
 # Database Models — persistent storage for every user
@@ -1159,7 +1115,16 @@ def current_user():
 # ---------------------------------------------------------------------------
 # Guest Auto-Login + Seed 12-Day History
 # ---------------------------------------------------------------------------
-GUEST_EMAIL = "student@synora.ai"
+GUEST_EMAIL = "student@synora.ai"   # legacy shared guest (old sessions keep working)
+GUEST_DOMAIN = "@guest.synora.app"  # every new visitor now gets their OWN private guest account
+
+PUBLIC_DIR = os.path.join(app.root_path, "public")
+_PUBLIC_FILES = ("logo.png", "favicon.ico", "icon-192.png", "icon-512.png", "apple-touch-icon.png",
+                 "site.webmanifest", "robots.txt", "privacy.html", "terms.html")
+
+
+def _is_guest_email(email):
+    return bool(email) and (email == GUEST_EMAIL or email.endswith(GUEST_DOMAIN))
 
 
 def _seed_guest_history(user):
@@ -1170,24 +1135,71 @@ def _seed_guest_history(user):
     db.session.commit()
 
 
+def _serve_public(fname):
+    return send_from_directory(PUBLIC_DIR, fname)
+
+
+for _f in _PUBLIC_FILES:
+    app.add_url_rule("/" + _f, endpoint="public_" + _f.replace(".", "_"),
+                     view_func=(lambda f=_f: _serve_public(f)))
+
+
 @app.before_request
 def ensure_guest_session():
-    # Skip guest auto-login for public/auth routes
-    public_paths = ("/login", "/signup", "/logout", "/auth/", "/static/", "/favicon", "/features", "/methodology")
-    if any(request.path.startswith(p) for p in public_paths) or request.path == "/":
+    # Keep the login cookie for 30 days instead of dropping it when the browser closes
+    # (this is what made saved tasks "disappear" after closing the app).
+    session.permanent = True
+    public_paths = ("/login", "/signup", "/logout", "/auth/", "/static/", "/favicon", "/features",
+                    "/methodology", "/forgot-password", "/reset-password", "/terms", "/privacy")
+    if (any(request.path.startswith(p) for p in public_paths) or request.path == "/"
+            or request.path.lstrip("/") in _PUBLIC_FILES):
         return
-    # If user is already logged in (not guest), skip
-    if session.get("email") and session["email"] != GUEST_EMAIL:
+    if current_user():
+        return  # real account, or this browser's existing guest
+    # New visitor: give them a private guest account tied to THIS browser's cookie
+    allowed, _ = _rate_allowed(_rate_key("guest-create"), 20, 60)
+    if not allowed:
         return
-    # Auto-create guest user if needed
-    guest = User.query.filter_by(email=GUEST_EMAIL).first()
-    if not guest:
-        guest = create_user("Student", GUEST_EMAIL, "")
+    email = f"g-{uuid.uuid4().hex[:16]}{GUEST_DOMAIN}"
+    guest = create_user("Student", email, "")
     _seed_guest_history(guest)
-    if not current_user():
-        session["email"] = GUEST_EMAIL
-        session["username"] = guest.username
+    session["email"] = email
+    session["username"] = guest.username
 
+
+
+# ---------------------------------------------------------------------------
+# Auto-injection: app icons on every HTML page, and the study-window fields on /planner
+# (so no template has to be edited by hand).
+# ---------------------------------------------------------------------------
+_ICON_TAGS = (
+    '<link rel="icon" href="/favicon.ico" sizes="any">'
+    '<link rel="apple-touch-icon" href="/apple-touch-icon.png">'
+    '<link rel="manifest" href="/site.webmanifest">'
+    '<meta name="theme-color" content="#37483d">'
+)
+_study_window_cache = {}
+
+
+def _study_window_html():
+    if "html" not in _study_window_cache:
+        try:
+            with open(os.path.join(app.root_path, "templates", "_study_window.html"), encoding="utf-8") as fh:
+                raw = fh.read()
+            _study_window_cache["html"] = _re.sub(r"\{#.*?#\}", "", raw, flags=_re.S)
+        except OSError:
+            _study_window_cache["html"] = ""
+    return _study_window_cache["html"]
+
+
+def _inject_html(body, path):
+    if "</head>" in body and 'rel="manifest"' not in body and "rel=\"icon\"" not in body:
+        body = body.replace("</head>", _ICON_TAGS + "</head>", 1)
+    if path.rstrip("/") == "/planner" and 'id="study-window"' not in body and "</body>" in body:
+        block = _study_window_html()
+        if block:
+            body = body.replace("</body>", block + "</body>", 1)
+    return body
 
 @app.after_request
 def _commit_after(response):
@@ -1234,6 +1246,15 @@ def _commit_after(response):
         db.session.commit()
     except Exception:
         db.session.rollback()
+    try:
+        if (response.mimetype == "text/html" and response.status_code == 200
+                and not response.direct_passthrough):
+            body = response.get_data(as_text=True)
+            new_body = _inject_html(body, request.path)
+            if new_body != body:
+                response.set_data(new_body)
+    except Exception as _e:
+        print(f"[INJECT] skipped: {_e}")
     return response
 
 
@@ -1270,8 +1291,10 @@ def login_required(view):
 # ---------------------------------------------------------------------------
 @app.route("/")
 def landing():
-    if session.get("email") and session["email"] != GUEST_EMAIL:
+    if session.get("email") and not _is_guest_email(session["email"]):
         return redirect(url_for("dashboard"))
+    if os.path.exists(os.path.join(PUBLIC_DIR, "index.html")):
+        return _serve_public("index.html")
     return redirect(url_for("login_page"))
 
 
@@ -1285,13 +1308,21 @@ def methodology():
     return render_template("methodology.html", active_tab="methodology")
 
 
+import hmac as _hmac
+_ADMIN_KEY = os.environ.get("ADMIN_KEY") or ""  # no default: admin stays disabled until you set it
+
+
+def _admin_eq(key, expected):
+    return bool(expected) and bool(key) and _hmac.compare_digest(str(key).encode(), str(expected).encode())
+
+
 @app.route("/admin")
 def admin_panel():
-    # Simple key check — set ADMIN_KEY env var on Render, default for local
+    # Simple key check — set the ADMIN_KEY environment variable in Vercel (no default)
     key = request.args.get("key") or request.headers.get("X-Admin-Key")
-    expected = os.environ.get("ADMIN_KEY", "synora-admin-2026")
-    if key != expected:
-        return f'''<div style="display:flex;min-height:100vh;align-items:center;justify-content:center;background:#111415;color:#e1e3e4;font-family:system-ui"><form style="background:#191c1d;padding:32px;border-radius:16px;border:1px solid rgba(255,255,255,0.08);text-align:center"><h2 style="color:#9ad3b6">Admin Access</h2><p style="color:#8a938c;font-size:13px">Enter admin key to view user data</p><input name="key" placeholder="ADMIN_KEY" style="width:100%;margin:12px 0;padding:10px 14px;border-radius:10px;background:#0c0f10;border:1px solid rgba(138,147,140,0.3);color:#e1e3e4"/><br><button type="submit" style="width:100%;padding:10px;background:#9ad3b6;color:#003825;border:none;border-radius:10px;font-weight:700">Unlock</button><p style="font-size:11px;color:#8a938c;margin-top:10px">Default local key: <code>synora-admin-2026</code></p></form></div>''', 401
+    expected = _ADMIN_KEY
+    if not _admin_eq(key, expected):
+        return f'''<div style="display:flex;min-height:100vh;align-items:center;justify-content:center;background:#111415;color:#e1e3e4;font-family:system-ui"><form style="background:#191c1d;padding:32px;border-radius:16px;border:1px solid rgba(255,255,255,0.08);text-align:center"><h2 style="color:#9ad3b6">Admin Access</h2><p style="color:#8a938c;font-size:13px">Enter admin key to view user data</p><input name="key" placeholder="ADMIN_KEY" style="width:100%;margin:12px 0;padding:10px 14px;border-radius:10px;background:#0c0f10;border:1px solid rgba(138,147,140,0.3);color:#e1e3e4"/><br><button type="submit" style="width:100%;padding:10px;background:#9ad3b6;color:#003825;border:none;border-radius:10px;font-weight:700">Unlock</button></form></div>''', 401
 
     # --- Search + filter + pagination ---
     q = (request.args.get("q") or "").strip()
@@ -1346,8 +1377,8 @@ def admin_panel():
 @app.route("/admin/user/<int:user_id>/toggle", methods=["POST"])
 def admin_toggle_user(user_id):
     key = request.args.get("key") or request.headers.get("X-Admin-Key")
-    expected = os.environ.get("ADMIN_KEY", "synora-admin-2026")
-    if key != expected:
+    expected = _ADMIN_KEY
+    if not _admin_eq(key, expected):
         return jsonify({"error": "Unauthorized"}), 401
     data = request.get_json(silent=True) or {}
     action = data.get("action")  # "disable" or "enable"
@@ -1367,7 +1398,7 @@ def admin_toggle_user(user_id):
 @app.route("/admin/export")
 def admin_export():
     key = request.args.get("key")
-    if key != os.environ.get("ADMIN_KEY", "synora-admin-2026"):
+    if not _admin_eq(key, _ADMIN_KEY):
         return jsonify({"error": "Unauthorized"}), 401
     users = User.query.all()
     data = []
@@ -1383,7 +1414,7 @@ def admin_export():
 
 def _admin_key_ok():
     key = request.args.get("key") or request.headers.get("X-Admin-Key")
-    return key == os.environ.get("ADMIN_KEY", "synora-admin-2026")
+    return _admin_eq(key, _ADMIN_KEY)
 
 
 @app.route("/admin/api/feedback", methods=["GET"])
@@ -1790,7 +1821,7 @@ def api_syllabus_parse_pdf():
     try:
         reader = PyPDF2.PdfReader(f)
         text = ""
-        for page in reader.pages[:8]:
+        for page in reader.pages[:30]:
             try:
                 text += (page.extract_text() or "") + "\n"
             except:
@@ -1798,14 +1829,13 @@ def api_syllabus_parse_pdf():
         text = text.strip()
         if not text or len(text) < 30:
             return jsonify({"error": "Could not extract text from PDF. Try a text-based PDF."}), 400
-        raw_text = text[:8000]
-        # Ask Gemini to intelligently read and structure the syllabus only
-        # when explicitly enabled; otherwise use the fast offline extractor.
-        if AI_PLANNER_ENABLED and GEMINI_MODEL and raw_text:
+        raw_text = text[:15000]
+        # Ask Gemini to intelligently read and structure the syllabus
+        if GEMINI_MODEL and raw_text:
             subj_line = f'Focus ONLY on subject "{subject_filter}" — extract only topics for this subject. Ignore other subjects.' if subject_filter else 'Extract all topics grouped by subject.'
             prompt = f"""
 You are an expert syllabus analyzer for {exam or "General Exam"}.
-PDF extracted text (first 8000 chars):
+PDF extracted text (first 15000 chars):
 {raw_text}
 
 Task: Intelligently read this syllabus PDF, clean OCR noise, and extract a structured syllabus.
@@ -1843,19 +1873,264 @@ Rules: Plain ASCII, no LaTeX, no backslashes, topics concise (3-8 words each), m
                     "full_cleaned": full_cleaned,
                     "subjects_found": subjects_found
                 })
-            except Exception:
-                pass  # fall through to the offline extractor below
-        topics = _clean_syllabus_topics(text[:2000], exam or "General Exam", subject_filter)
+            except Exception as e:
+                # Fallback: return raw text as syllabus
+                return jsonify({
+                    "extracted_length": len(text),
+                    "raw_preview": raw_text[:600],
+                    "topics": [l.strip() for l in raw_text.split("\n") if len(l.strip())>3][:20],
+                    "syllabus_text": raw_text[:2000],
+                    "full_cleaned": raw_text[:600],
+                    "subjects_found": []
+                })
         return jsonify({
             "extracted_length": len(text),
-            "raw_preview": raw_text[:600],
-            "topics": topics,
-            "syllabus_text": "\n".join(topics),
-            "full_cleaned": "; ".join(topics)[:400],
+            "raw_preview": raw_text[:600] if 'raw_text' in locals() else text[:600],
+            "topics": [l.strip() for l in text.split("\n") if len(l.strip())>3][:20],
+            "syllabus_text": text[:2000],
+            "full_cleaned": text[:600],
             "subjects_found": []
         })
     except Exception as e:
         return jsonify({"error": f"PDF parse failed: {str(e)}"}), 500
+
+
+# ---------------------------------------------------------------------------
+# Study planner
+#   * Gemini only does ONE small job: split the syllabus into ordered study units
+#     with a relative effort weight (fast, short JSON, works inside Vercel's time limit).
+#   * Python then schedules those units day by day INSIDE the student's own study
+#     window (from-time -> to-time) using the chosen hours per day. This guarantees
+#     real clock times, no overflow past the exam date, and a repeatable result.
+#   * Everything is saved to the database before the response is returned.
+# ---------------------------------------------------------------------------
+_HM_RE = _re.compile(r"^([01]?\d|2[0-3]):([0-5]\d)$")
+_BLOCK_MIN = 90     # longest uninterrupted study block
+_BREAK_MIN = 10     # break between blocks
+_MAX_UNITS = 60
+_MAX_PLAN_DAYS = 360
+
+
+def _hm_to_mins(hm, default=None):
+    m = _HM_RE.match((hm or "").strip())
+    if not m:
+        return default
+    return int(m.group(1)) * 60 + int(m.group(2))
+
+
+def _mins_to_hm(mins):
+    mins = max(0, min(int(mins), 24 * 60 - 1))
+    return f"{mins // 60:02d}:{mins % 60:02d}"
+
+
+def _ceil5(n):
+    return -(-int(n) // 5) * 5
+
+
+def _loads_json_loose(text, opener="["):
+    """Parse JSON that may be wrapped in markdown fences / stray text / bad backslashes."""
+    closer = "]" if opener == "[" else "}"
+    t = (text or "").strip()
+    s, e = t.find(opener), t.rfind(closer)
+    if s != -1 and e != -1:
+        t = t[s:e + 1]
+    try:
+        return json.loads(t)
+    except json.JSONDecodeError:
+        fixed = _re.sub(r'\\(?!["\\/bfnrtu])', r'\\\\', t)
+        return json.loads(fixed)
+
+
+def _day_blocks(window_min, want_min):
+    """Split one day's study time into blocks (multiples of 5 min, <= 90 min each)
+    so that blocks + breaks fit inside the study window. Returns [] if nothing fits."""
+    want = (min(int(want_min), int(window_min)) // 5) * 5
+    while want >= 30:
+        n = -(-want // _BLOCK_MIN)
+        if want + _BREAK_MIN * (n - 1) <= window_min:
+            slots = want // 5
+            base, extra = divmod(slots, n)
+            return [5 * (base + (1 if i < extra else 0)) for i in range(n)]
+        want -= 5
+    return []
+
+
+def _plan_units(exam, subject, syllabus, exam_subjects):
+    """Ordered study units [{name, weight(1-5), priority}] from the syllabus."""
+    units = []
+    if GEMINI_MODEL:
+        subject_line = (f'Only include topics of the subject "{subject}".' if subject
+                        else "Cover every subject in the syllabus.")
+        prompt = f"""
+You are an expert {exam} study planner (subjects: {exam_subjects}).
+Break the syllabus below into an ORDERED list of study units (chapters / topics) in the best
+learning order (foundations first). {subject_line}
+Syllabus:
+{syllabus[:12000]}
+
+Return ONLY a JSON array with at most {_MAX_UNITS} items, no markdown, plain ASCII, no backslashes:
+[{{"name": "Chapter: Topic", "weight": 3, "priority": "P1"}}]
+- weight 1-5 = relative study effort (size x difficulty)
+- priority P1 = high-yield/hardest, P2 = medium, P3 = easy
+"""
+        try:
+            raw = _loads_json_loose(_gemini_generate(prompt).text, "[")
+            for u in raw if isinstance(raw, list) else []:
+                if not isinstance(u, dict):
+                    continue
+                name = str(u.get("name") or "").strip()[:100]
+                if not name:
+                    continue
+                try:
+                    weight = max(1.0, min(5.0, float(u.get("weight", 2))))
+                except (TypeError, ValueError):
+                    weight = 2.0
+                prio = u.get("priority") if u.get("priority") in ("P1", "P2", "P3") else "P2"
+                units.append({"name": name, "weight": weight, "priority": prio})
+        except Exception as e:  # AI failure must never block the plan
+            print(f"[PLANNER] AI unit split failed, using fallback: {e}")
+            units = []
+    if not units:
+        parts = _re.split(r"[\n;\u2022]+", syllabus)
+        if len(parts) < 4:
+            parts = _re.split(r"[\n;,\u2022]+", syllabus)
+        seen = set()
+        for p in parts:
+            p = _re.sub(r"^[\s\-\*\d\.\)]+", "", p).strip()[:100]
+            if len(p) >= 3 and p.lower() not in seen:
+                seen.add(p.lower())
+                units.append({"name": p, "weight": 2.0, "priority": "P2"})
+    return units[:_MAX_UNITS]
+
+
+def _build_schedule(units, today, exam_date, win_start, win_end, daily_min, now_min):
+    """Place units on real days/clock times. Returns (tasks_without_ids, warnings)."""
+    warnings = []
+    days = []
+    d = today
+    last_day = min(exam_date - timedelta(days=1), today + timedelta(days=_MAX_PLAN_DAYS))
+    while d <= last_day:
+        start = win_start
+        if d == today:
+            start = max(win_start, _ceil5(now_min))
+        blocks = _day_blocks(win_end - start, daily_min)
+        if d == today and sum(blocks) < 45:
+            blocks = []  # too little of today left -> start tomorrow
+        if blocks:
+            days.append({"date": d, "start": start, "blocks": blocks, "rev": False})
+        d += timedelta(days=1)
+    if not days:
+        return [], ["No study time is available before the exam with these settings."]
+
+    n = len(days)
+    if n >= 5:
+        for i in range(n):
+            if (i + 1) % 7 == 0:
+                days[i]["rev"] = True
+        days[-1]["rev"] = True  # last day before the exam = final revision
+    content_days = [dd for dd in days if not dd["rev"]]
+    cap = sum(sum(dd["blocks"]) for dd in content_days)
+
+    # --- allocate capacity to units proportionally to weight (5-minute slots) ---
+    slots_total = cap // 5
+    total_w = sum(u["weight"] for u in units) or 1
+    raw = [u["weight"] / total_w * slots_total for u in units]
+    alloc = [int(r) for r in raw]
+    leftover = slots_total - sum(alloc)
+    for i in sorted(range(len(units)), key=lambda i: raw[i] - alloc[i], reverse=True)[:leftover]:
+        alloc[i] += 1
+    queue = [[i, a * 5] for i, a in enumerate(alloc) if a > 0]
+    dropped = [units[i]["name"] for i, a in enumerate(alloc) if a == 0]
+    if dropped:
+        warnings.append(f"{len(dropped)} topic(s) did not fit in the available time. Add more hours per day or a later exam date.")
+    avg = cap / max(1, len(queue))
+    if cap and avg < 30:
+        warnings.append(f"Only about {int(avg)} minutes per topic is available. Consider more hours per day.")
+
+    # --- walk content days, fill blocks, merge same-unit segments per day ---
+    day_items = []          # (day_index, unit_index, start, end, minutes)
+    recent_since_rev = []   # unit indexes studied since last revision day
+    rev_pool = {}           # day_index -> units to revise
+    for di, dd in enumerate(days):
+        if dd["rev"]:
+            rev_pool[di] = list(dict.fromkeys(recent_since_rev))
+            recent_since_rev = []
+            continue
+        cursor = dd["start"]
+        merged = {}
+        last_ui = None
+        for bi, blen in enumerate(dd["blocks"]):
+            left = blen
+            while left > 0 and queue:
+                ui, remaining = queue[0]
+                if last_ui is not None and ui != last_ui and left < 30 and remaining > left:
+                    # Too little room left to start a new topic: finish the previous topic
+                    # with it instead of leaving a tiny 10-20 minute fragment.
+                    merged[last_ui][1] += left
+                    merged[last_ui][2] += left
+                    queue[0][1] -= left
+                    cursor += left
+                    left = 0
+                else:
+                    take = min(remaining, left)
+                    if ui in merged:
+                        merged[ui][1] = cursor + take
+                        merged[ui][2] += take
+                    else:
+                        merged[ui] = [cursor, cursor + take, take]
+                    last_ui = ui
+                    cursor += take
+                    left -= take
+                    queue[0][1] -= take
+                # a topic left with a sliver (< 30 min) hands it to the next topic
+                if 0 < queue[0][1] < 30 and len(queue) > 1:
+                    queue[1][1] += queue[0][1]
+                    queue.pop(0)
+                elif queue[0][1] <= 0:
+                    queue.pop(0)
+            cursor += _BREAK_MIN
+        for ui, (s, e, m) in merged.items():
+            day_items.append((di, ui, s, e, m))
+            recent_since_rev.append(ui)
+
+    # --- part numbering for units spread over several days ---
+    parts_total = {}
+    for _, ui, *_ in day_items:
+        parts_total[ui] = parts_total.get(ui, 0) + 1
+    parts_seen = {}
+    tasks = []
+    for di, ui, s, e, m in day_items:
+        u = units[ui]
+        parts_seen[ui] = parts_seen.get(ui, 0) + 1
+        name = u["name"] if parts_total[ui] == 1 else f'{u["name"]} (part {parts_seen[ui]}/{parts_total[ui]})'
+        tasks.append({
+            "name": name[:120], "date": days[di]["date"].isoformat(),
+            "start_time": _mins_to_hm(s), "end_time": _mins_to_hm(e), "duration": m,
+            "priority": u["priority"], "kind": "study",
+        })
+
+    # --- revision days: weekly + final day ---
+    all_by_weight = [i for i in sorted(range(len(units)), key=lambda i: -units[i]["weight"]) if alloc[i] > 0]
+    for di, dd in enumerate(days):
+        if not dd["rev"]:
+            continue
+        pool = rev_pool.get(di) or []
+        final = di == n - 1
+        if final or not pool:
+            pool = all_by_weight[:max(len(dd["blocks"]), 4)] or pool
+        cursor = dd["start"]
+        for bi, blen in enumerate(dd["blocks"]):
+            ui = pool[bi % len(pool)] if pool else None
+            label = units[ui]["name"] if ui is not None else "all topics"
+            tasks.append({
+                "name": (f"{'Final revision' if final else 'Weekly revision'}: {label}")[:120],
+                "date": dd["date"].isoformat(),
+                "start_time": _mins_to_hm(cursor), "end_time": _mins_to_hm(cursor + blen),
+                "duration": blen, "priority": "P2" if final else "P3", "kind": "revision",
+            })
+            cursor += blen + _BREAK_MIN
+    tasks.sort(key=lambda t: (t["date"], t["start_time"]))
+    return tasks, warnings
 
 
 @app.route("/api/syllabus/generate", methods=["POST"])
@@ -1865,7 +2140,6 @@ def api_syllabus_generate():
     exam = (data.get("exam") or "").strip()
     syllabus = (data.get("syllabus") or "").strip()
     exam_date_str = (data.get("exam_date") or "").strip()
-    daily_hours = int(data.get("daily_hours", 3))
     subject = (data.get("subject") or "").strip()
     if not exam or not syllabus or not exam_date_str:
         return jsonify({"error": "Exam, syllabus and exam date are required."}), 400
@@ -1875,161 +2149,92 @@ def api_syllabus_generate():
         exam_date = datetime.strptime(exam_date_str, "%Y-%m-%d").date()
     except ValueError:
         return jsonify({"error": "Invalid exam date format. Use YYYY-MM-DD."}), 400
-    today = datetime.now().date()
+    now = datetime.now()
+    today = now.date()
     if exam_date <= today:
         return jsonify({"error": "Exam date must be in the future."}), 400
-    days_left = (exam_date - today).days
-    # Cap planning horizon at 360 days for sanity
-    gen_days = min(days_left, 360)
-    syllabus_snippet = syllabus[:4000]
-    subject_line = f'Subject focus: "{subject}" — ONLY schedule topics belonging to this subject. Ignore all other subjects.' if subject else 'Schedule across all subjects in the syllabus.'
-    exam_subjects = ", ".join(EXAM_CONFIGS[exam].get("subjects", []))
 
-    def build_batch_prompt(batch_start, batch_end, batch_no, total_batches):
-        return f"""
-You are an expert study planner for {exam} (exam date: {exam_date_str}, subjects: {exam_subjects}). Today is {today.isoformat()}.
-{subject_line}
-Syllabus to cover:
-{syllabus_snippet}
+    # --- study window + hours per day ---
+    win_start = _hm_to_mins(data.get("study_start"), 9 * 60)
+    win_end = _hm_to_mins(data.get("study_end"), 21 * 60)
+    if win_end <= win_start:
+        return jsonify({"error": "Study end time must be after the start time."}), 400
+    window = win_end - win_start
+    if window < 30:
+        return jsonify({"error": "Your study window must be at least 30 minutes long."}), 400
+    try:
+        hours = float(data.get("daily_hours", 3))
+    except (TypeError, ValueError):
+        return jsonify({"error": "Study hours per day must be a number."}), 400
+    if not (0.5 <= hours <= 16):
+        return jsonify({"error": "Study hours per day must be between 0.5 and 16."}), 400
+    daily_min = _ceil5(hours * 60)
+    warnings = []
+    blocks_probe = _day_blocks(window, daily_min)
+    if sum(blocks_probe) < daily_min:
+        warnings.append(
+            f"Your {window // 60}h {window % 60}m window (with short breaks) fits about "
+            f"{sum(blocks_probe) / 60:.1f}h of study per day, so that is what was scheduled.")
 
-Daily study capacity: {daily_hours} hours.
-The FULL plan spans {gen_days} days ({(today + timedelta(days=1)).isoformat()} to {(today + timedelta(days=min(days_left, 360))).isoformat()}), divided into {total_batches} generation batches.
-This is batch {batch_no} of {total_batches}: generate ONLY days from {batch_start.isoformat()} to {batch_end.isoformat()} ({((batch_end - batch_start).days + 1)} days).
-Distribute the ENTIRE syllabus evenly across ALL {gen_days} days mentally, then output only this batch's slice — later batches will cover later portions. Harder topics get more days. Include 1 revision day per week.
-
-Return ONLY valid JSON array with this exact structure (no markdown, no fences, plain ASCII, no backslashes):
-[
-  {{
-    "date": "{batch_start.isoformat()}",
-    "tasks": [
-      {{"name": "Topic: Subtopic", "duration": 60, "priority": "P1"}}
-    ]
-  }}
-]
-Rules:
-- EXACTLY one entry per date from {batch_start.isoformat()} to {batch_end.isoformat()}, no skipped dates.
-- Each day: 1-3 topic tasks, total duration approx {daily_hours*60} minutes (±30 min).
-- These are DAILY TOPIC TARGETS — no clock times needed, just what to finish that day.
-- Priority P1 = hardest/most important, P2 = medium, P3 = revision/easy.
-- Use plain ASCII only, no LaTeX, no backslashes.
-- No extra text.
-"""
+    # --- build the plan ---
+    units = _plan_units(exam, subject, syllabus, ", ".join(EXAM_CONFIGS[exam].get("subjects", [])))
+    if not units:
+        return jsonify({"error": "Could not find any topics in the syllabus text."}), 400
+    now_min = now.hour * 60 + now.minute
+    raw_tasks, sched_warnings = _build_schedule(units, today, exam_date, win_start, win_end, daily_min, now_min)
+    warnings += sched_warnings
+    if not raw_tasks:
+        return jsonify({"error": warnings[0] if warnings else "Could not build a schedule."}), 400
 
     user = current_user()
     plan_id = str(uuid.uuid4())
-    created_tasks = []
-
-    plan_days_all = []
-
-    if AI_PLANNER_ENABLED and GEMINI_MODEL:
-        # === CHUNKED GENERATION: batches run in PARALLEL so long plans stay fast ===
-        from concurrent.futures import ThreadPoolExecutor
-        BATCH = 40
-        batch_ranges = []
-        bs = today + timedelta(days=1)
-        while bs <= min(today + timedelta(days=gen_days), exam_date):
-            be = min(bs + timedelta(days=BATCH - 1), min(today + timedelta(days=gen_days), exam_date))
-            batch_ranges.append((bs, be))
-            bs = be + timedelta(days=1)
-        total_batches = len(batch_ranges)
-
-        def gen_batch(args):
-            bi, (b_start, b_end) = args
-            prompt = build_batch_prompt(b_start, b_end, bi + 1, total_batches)
-            for attempt in range(2):  # one retry per batch
-                try:
-                    resp = _gemini_generate(prompt)
-                    txt = resp.text.strip()
-                    if "```" in txt:
-                        si, ei = txt.find("["), txt.rfind("]")
-                        if si != -1 and ei != -1:
-                            txt = txt[si:ei+1]
-                    si, ei = txt.find("["), txt.rfind("]")
-                    if si != -1 and ei != -1:
-                        txt = txt[si:ei+1]
-                    try:
-                        days = json.loads(txt)
-                    except json.JSONDecodeError:
-                        fixed = _re.sub(r'\\(?!["\\/bfnrtu])', r'\\\\', txt)
-                        days = json.loads(fixed)
-                    if isinstance(days, list):
-                        return days
-                except Exception:
-                    if attempt == 1:
-                        return []
-            return []
-
-        if total_batches:
-            with ThreadPoolExecutor(max_workers=min(3, total_batches)) as pool:
-                results = list(pool.map(gen_batch, enumerate(batch_ranges)))
-            for chunk in results:
-                plan_days_all.extend(chunk)
-
-    # If the AI is missing, misconfigured or returned unusable output, still
-    # give the user a complete day-wise plan from the syllabus they supplied.
-    if not plan_days_all:
-        topics = _clean_syllabus_topics(syllabus, exam, subject)
-        plan_days_all = _build_offline_plan_days(
-            topics, today + timedelta(days=1), gen_days, daily_hours
-        )
+    label = subject or "All Subjects"
+    new_tasks = []
+    for t in raw_tasks:
+        prio = t["priority"]
+        new_tasks.append({
+            "id": str(uuid.uuid4()), "name": t["name"], "date": t["date"],
+            "start_time": t["start_time"], "end_time": t["end_time"], "no_time": False,
+            "duration": t["duration"], "priority": prio,
+            "energy": "High" if prio == "P1" else "Med" if prio == "P2" else "Low",
+            "completed": False, "healed": False, "is_syllabus": True, "plan_id": plan_id,
+            "kind": t["kind"],
+        })
+    plan = {
+        "id": plan_id, "exam": exam, "subject": label, "syllabus": syllabus[:600],
+        "exam_date": exam_date_str, "daily_hours": hours, "study_start": _mins_to_hm(win_start),
+        "study_end": _mins_to_hm(win_end), "created_at": now.isoformat(),
+        "days_generated": len({t["date"] for t in new_tasks}), "total_tasks": len(new_tasks),
+        "days_left_total": (exam_date - today).days, "topics": len(units),
+    }
 
     try:
-        plan_days = plan_days_all
-        if not isinstance(plan_days, list) or not plan_days:
-            raise ValueError("Invalid plan format")
-
-        # Create tasks — daily targets WITHOUT fixed times
-        seen_dates = set()
-        for day in plan_days:
-            d = day.get("date")
-            # Validate date & dedupe (later batches could overlap boundary)
-            try:
-                dd = datetime.strptime(d, "%Y-%m-%d").date()
-            except Exception:
-                continue
-            if dd in seen_dates or dd > today + timedelta(days=gen_days) or dd > exam_date:
-                continue
-            seen_dates.add(dd)
-            for t in day.get("tasks", [])[:3]:
-                name = (t.get("name") or "Study").strip()[:120]
-                try:
-                    dur = max(30, min(240, int(t.get("duration", 60))))
-                except (TypeError, ValueError):
-                    dur = 60
-                prio = t.get("priority") if t.get("priority") in ("P1","P2","P3") else "P2"
-                task = {
-                    "id": str(uuid.uuid4()),
-                    "name": name,
-                    "start_time": "09:00",
-                    "end_time": "18:00",
-                    "no_time": True,
-                    "duration": dur,
-                    "energy": "High" if prio=="P1" else "Med" if prio=="P2" else "Low",
-                    "priority": prio,
-                    "completed": False,
-                    "healed": False,
-                    "date": d,
-                    "is_syllabus": True,
-                    "plan_id": plan_id,
-                }
-                user["tasks"].append(task)
-                created_tasks.append(task)
-        plan = {
-            "id": plan_id,
-            "exam": exam,
-            "subject": subject or "All Subjects",
-            "syllabus": syllabus[:600],
-            "exam_date": exam_date_str,
-            "daily_hours": daily_hours,
-            "created_at": datetime.now().isoformat(),
-            "days_generated": gen_days,
-            "total_tasks": len(created_tasks),
-            "days_left_total": days_left,
-        }
-        user.setdefault("syllabus_plans", []).append(plan)
-        return jsonify({"plan": plan, "tasks": created_tasks})
+        from sqlalchemy.orm.attributes import flag_modified
+        if user.tasks_data is None:
+            user.tasks_data = []
+        if user.syllabus_data is None:
+            user.syllabus_data = []
+        # Keep all plans and their tasks so multiple syllabus PDFs / subjects can be added
+        user.tasks_data.extend(new_tasks)
+        user.syllabus_data.append(plan)
+        flag_modified(user, "tasks_data")
+        flag_modified(user, "syllabus_data")
+        db.session.commit()  # saved BEFORE we answer: survives closing the app
     except Exception as e:
-        return jsonify({"error": f"Failed to generate plan: {str(e)}"}), 500
+        db.session.rollback()
+        print(f"[PLANNER] save failed: {e}")
+        return jsonify({"error": "Could not save your plan. Please try again."}), 500
+    return jsonify({"plan": plan, "tasks": new_tasks, "warnings": warnings, "saved": True})
+
+
+def _find_slot(busy, win_start, win_end, dur):
+    """First free gap >= dur minutes inside the window, given busy [(start, end)] minutes."""
+    cursor = win_start
+    for s, e in sorted(busy):
+        if s - cursor >= dur:
+            return cursor
+        cursor = max(cursor, e + _BREAK_MIN)
+    return cursor if win_end - cursor >= dur else None
 
 
 @app.route("/api/syllabus/<plan_id>/reschedule", methods=["POST"])
@@ -2039,75 +2244,72 @@ def api_syllabus_reschedule(plan_id):
     plan = next((p for p in user.get("syllabus_plans", []) if p["id"] == plan_id), None)
     if not plan:
         return jsonify({"error": "Plan not found."}), 404
-    today_str = datetime.now().strftime("%Y-%m-%d")
-    # Collect missed tasks (syllabus tasks, date < today, not completed)
-    missed = [t for t in user["tasks"] if t.get("plan_id")==plan_id and t.get("date","") < today_str and not t.get("completed")]
+    now = datetime.now()
+    today = now.date()
+    today_str = today.isoformat()
+    now_hm = now.strftime("%H:%M")
+    tasks = user["tasks"]
+
+    def is_missed(t):
+        d = t.get("date") or ""
+        return d < today_str or (d == today_str and (t.get("end_time") or "23:59") <= now_hm and not t.get("no_time"))
+
+    missed = sorted(
+        [t for t in tasks if t.get("plan_id") == plan_id and not t.get("completed") and is_missed(t)],
+        key=lambda t: (t.get("date") or "", t.get("start_time") or ""))
     if not missed:
-        return jsonify({"message": "No missed tasks to reschedule!", "rescheduled": 0})
-    if not GEMINI_MODEL:
-        # Simple fallback: push missed tasks to next 3 days
-        future_dates = [(datetime.now().date() + timedelta(days=i+1)).strftime("%Y-%m-%d") for i in range(3)]
-        for idx, t in enumerate(missed):
-            t["date"] = future_dates[idx % len(future_dates)]
-            t["healed"] = True
-        return jsonify({"message": f"Rescheduled {len(missed)} missed tasks to next 3 days.", "rescheduled": len(missed)})
-    # AI smart reschedule
-    remaining = [t for t in user["tasks"] if t.get("plan_id")==plan_id and not t.get("completed") and t.get("date","") >= today_str]
-    missed_names = [t["name"] for t in missed[:10]]
-    remaining_names = [t["name"] for t in remaining[:10]]
-    prompt = f"""
-Exam: {plan["exam"]} on {plan["exam_date"]}. Today is {today_str}.
-Missed tasks (not completed, overdue): {", ".join(missed_names) or "none"}
-Remaining upcoming tasks: {", ".join(remaining_names) or "none"}
-
-TASK: Redistribute the missed tasks smartly into the next 7 days, interleaving with remaining topics so load is balanced (max 3 tasks/day, prioritize missed high-priority first).
-
-Return ONLY JSON array:
-[
-  {{"task_name": "Exact name from missed list", "new_date": "YYYY-MM-DD"}}
-]
-No markdown, no extra text, plain ASCII.
-"""
+        return jsonify({"message": "No missed tasks to reschedule!", "rescheduled": 0, "unplaced": 0})
     try:
-        resp = _gemini_generate(prompt)
-        text = resp.text.strip()
-        if "```" in text:
-            s, e = text.find("["), text.rfind("]")
-            if s != -1 and e != -1:
-                text = text[s:e+1]
-        s, e = text.find("["), text.rfind("]")
-        if s != -1 and e != -1:
-            text = text[s:e+1]
-        try:
-            mapping = json.loads(text)
-        except json.JSONDecodeError:
-            import re
-            fixed = re.sub(r'\\(?!["\\/bfnrtu])', r'\\\\', text)
-            mapping = json.loads(fixed)
-        name_to_task = {t["name"]: t for t in missed}
-        cnt = 0
-        for m in mapping:
-            nm = m.get("task_name")
-            nd = m.get("new_date")
-            if nm in name_to_task and nd:
-                try:
-                    datetime.strptime(nd, "%Y-%m-%d")
-                    name_to_task[nm]["date"] = nd
-                    name_to_task[nm]["healed"] = True
-                    cnt += 1
-                except:
-                    continue
-        # Fallback for any missed not mapped by AI
-        if cnt < len(missed):
-            fallback_dates = [(datetime.now().date() + timedelta(days=i+1)).strftime("%Y-%m-%d") for i in range(7)]
-            for t in missed:
-                if not t.get("healed"):
-                    t["date"] = fallback_dates[0]
-                    t["healed"] = True
-                    cnt += 1
-        return jsonify({"message": f"AI rescheduled {cnt} missed tasks smartly for the next week.", "rescheduled": cnt})
+        exam_date = datetime.strptime(plan["exam_date"], "%Y-%m-%d").date()
+    except (KeyError, ValueError):
+        return jsonify({"error": "This plan has no valid exam date."}), 400
+    last_day = exam_date - timedelta(days=1)
+    if last_day < today:
+        return jsonify({"error": "The exam date has passed, so tasks cannot be rescheduled."}), 400
+
+    win_start = _hm_to_mins(plan.get("study_start"), 9 * 60)
+    win_end = _hm_to_mins(plan.get("study_end"), 21 * 60)
+    missed_ids = {t["id"] for t in missed}
+    busy = {}
+    for t in tasks:
+        if t["id"] in missed_ids or t.get("completed") or t.get("no_time"):
+            continue
+        s, e = _hm_to_mins(t.get("start_time")), _hm_to_mins(t.get("end_time"))
+        if s is not None and e is not None and e > s:
+            busy.setdefault(t.get("date"), []).append((s, e))
+
+    placed = unplaced = 0
+    for t in missed:
+        s0, e0 = _hm_to_mins(t.get("start_time"), 0), _hm_to_mins(t.get("end_time"), 0)
+        dur = int(t.get("duration") or (e0 - s0) or 60)
+        dur = max(15, min(dur, win_end - win_start))
+        d = today
+        done = False
+        while d <= last_day and not done:
+            ds = d.isoformat()
+            ws = max(win_start, _ceil5(now.hour * 60 + now.minute)) if d == today else win_start
+            slot = _find_slot(busy.get(ds, []), ws, win_end, dur)
+            if slot is not None:
+                t["date"], t["start_time"], t["end_time"] = ds, _mins_to_hm(slot), _mins_to_hm(slot + dur)
+                t["no_time"], t["healed"] = False, True
+                busy.setdefault(ds, []).append((slot, slot + dur))
+                placed += 1
+                done = True
+            d += timedelta(days=1)
+        if not done:
+            unplaced += 1
+    try:
+        from sqlalchemy.orm.attributes import flag_modified
+        flag_modified(user, "tasks_data")
+        db.session.commit()
     except Exception as e:
-        return jsonify({"error": f"Reschedule failed: {str(e)}"}), 500
+        db.session.rollback()
+        print(f"[PLANNER] reschedule save failed: {e}")
+        return jsonify({"error": "Could not save the new schedule. Please try again."}), 500
+    msg = f"Moved {placed} missed task(s) into your free study time before the exam."
+    if unplaced:
+        msg += f" {unplaced} could not fit; add more study hours or extend your window."
+    return jsonify({"message": msg, "rescheduled": placed, "unplaced": unplaced})
 
 
 @app.route("/api/syllabus/<plan_id>", methods=["DELETE"])
@@ -3435,7 +3637,7 @@ def api_community_delete_post(post_id):
     if not post:
         return jsonify({"error": "Post not found"}), 404
     # Allow if author or admin
-    is_admin = user.email == os.environ.get("ADMIN_EMAIL", "admin@synora.app")
+    is_admin = user.email == os.environ.get("ADMIN_EMAIL", "")
     if post.user_id != user.id and not is_admin:
         return jsonify({"error": "Not authorized"}), 403
     post.is_deleted = True
@@ -3505,7 +3707,7 @@ def api_community_delete_comment(comment_id):
     if not comment:
         return jsonify({"error": "Comment not found"}), 404
     post = db.session.get(CommunityPost, comment.post_id)
-    is_admin = user.email == os.environ.get("ADMIN_EMAIL", "admin@synora.app")
+    is_admin = user.email == os.environ.get("ADMIN_EMAIL", "")
     if comment.user_id != user.id and (not post or post.user_id != user.id) and not is_admin:
         return jsonify({"error": "Not authorized"}), 403
     comment.is_deleted = True
@@ -3609,7 +3811,7 @@ def api_community_stats():
 # Feedback & Suggestions — every user's voice matters
 # ---------------------------------------------------------------------------
 def _feedback_admin():
-    return os.environ.get("ADMIN_EMAIL", "admin@synora.app")
+    return os.environ.get("ADMIN_EMAIL", "")
 
 
 @app.route("/api/feedback", methods=["GET"])
@@ -3768,6 +3970,9 @@ def signup_post():
         age = int(age) if age else None
     except:
         age = None
+    guest_src = current_user()
+    if guest_src is not None and (not _is_guest_email(guest_src.email) or guest_src.email == GUEST_EMAIL):
+        guest_src = None  # only migrate a private guest's data, never a real/shared account
     # Email is implicitly verified via the signup itself (no OTP provider needed).
     user = User(
         username=username, email=email, password=_hash_password(password), phone=phone or None,
@@ -3776,10 +3981,27 @@ def signup_post():
         school=school, age=age, onboarded=bool(exam_goal or study_level),
         auth_provider="email"
     )
+    if guest_src is not None:
+        import copy
+        try:
+            user.tasks_data = copy.deepcopy(list(guest_src.tasks_data or []))
+            user.syllabus_data = copy.deepcopy(list(guest_src.syllabus_data or []))
+            user.focus_data = copy.deepcopy(list(guest_src.focus_data or []))
+            user.quiz_history = copy.deepcopy(list(guest_src.quiz_history or []))
+            user.learning_data = copy.deepcopy(dict(guest_src.learning_data or {}))
+        except Exception as _e:
+            print(f"[SIGNUP] guest data carry-over skipped: {_e}")
     db.session.add(user)
     db.session.commit()
+    if guest_src is not None:
+        try:
+            db.session.delete(guest_src)
+            db.session.commit()
+        except Exception:
+            db.session.rollback()
     session["email"] = email
     session["username"] = username
+    session.permanent = True
     return redirect(url_for("dashboard"))
 
 @app.route("/login", methods=["GET"])
@@ -3806,6 +4028,7 @@ def login_post():
         return render_template("login_new.html", error="This account has been disabled by an administrator. Contact support@syntaxora.app.")
     session["email"] = user.email
     session["username"] = user.username
+    session.permanent = True
     return redirect(url_for("dashboard"))
 
 @app.route("/logout")
@@ -3833,7 +4056,7 @@ def method_not_allowed(e):
 
 @app.errorhandler(413)
 def too_large(e):
-    return jsonify({"error": "File too large (max 16MB)"}), 413
+    return jsonify({"error": f"File too large (max {MAX_UPLOAD_MB}MB)"}), 413
 
 @app.errorhandler(500)
 def server_error(e):
@@ -3852,11 +4075,11 @@ def server_error(e):
 # ---------------------------------------------------------------------------
 @app.route("/terms")
 def terms():
-    return render_template("terms.html")
+    return _serve_public("terms.html")
 
 @app.route("/privacy")
 def privacy():
-    return render_template("privacy.html")
+    return _serve_public("privacy.html")
 
 
 # ---------------------------------------------------------------------------
@@ -3999,6 +4222,30 @@ def profile_update():
 # ---------------------------------------------------------------------------
 # Forgot / change password flow
 # ---------------------------------------------------------------------------
+def _mail_configured():
+    return bool(os.environ.get("RESEND_API_KEY") and os.environ.get("MAIL_FROM"))
+
+
+def _send_reset_email(to, link):
+    """Send the reset link through Resend's HTTPS API (works on Vercel, no SMTP needed)."""
+    if not _mail_configured():
+        return False
+    import urllib.request
+    payload = json.dumps({
+        "from": os.environ["MAIL_FROM"], "to": [to], "subject": "Reset your Synora password",
+        "html": (f'<p>Hi,</p><p>Use this link within 30 minutes to reset your Synora password:</p>'
+                 f'<p><a href="{link}">{link}</a></p><p>If you did not ask for this, ignore this email.</p>'),
+    }).encode()
+    req = urllib.request.Request("https://api.resend.com/emails", data=payload, method="POST", headers={
+        "Authorization": "Bearer " + os.environ["RESEND_API_KEY"], "Content-Type": "application/json"})
+    try:
+        urllib.request.urlopen(req, timeout=8)
+        return True
+    except Exception as e:
+        print(f"[RESET] email send failed: {e}")
+        return False
+
+
 @app.route("/forgot-password", methods=["GET"])
 def forgot_password():
     return render_template("forgot_password.html")
@@ -4014,19 +4261,23 @@ def forgot_password_post():
     # Always show a generic message to avoid revealing whether an email exists
     # (prevents account enumeration).
     if not user:
-        return render_template("forgot_password_done.html", email=email, sent=False)
+        return render_template("forgot_password_done.html", email=email, sent=_mail_configured())
     # Generate a reset token tied to this user
-    token = uuid.uuid4().hex
+    import secrets
+    token = secrets.token_urlsafe(32)
     user.password_reset_token = token
     user.password_reset_expires = datetime.utcnow() + timedelta(minutes=30)
     db.session.commit()
     # Build a reset link from the current host.
     # This keeps the flow 100% credential-free: no SMTP/app-password needed.
     # In production you can later swap in a mail service by setting MAIL_* env vars.
-    reset_link = url_for("reset_password", token=token, _external=True)
-    print(f"[RESET] {email} token={token}")
-    return render_template("forgot_password_done.html", email=email, sent=False,
-                           demo_link=reset_link)
+    base = (os.environ.get("SYNORA_BASE_URL") or "").rstrip("/")
+    reset_link = (base + url_for("reset_password", token=token)) if base else url_for("reset_password", token=token, _external=True)
+    _send_reset_email(email, reset_link)
+    if os.environ.get("SYNORA_DEMO_RESET") == "1":  # local testing only
+        return render_template("forgot_password_done.html", email=email, sent=_mail_configured(), demo_link=reset_link)
+    # Same response whether or not the email exists (no account enumeration)
+    return render_template("forgot_password_done.html", email=email, sent=_mail_configured())
 
 
 # ---------------------------------------------------------------------------

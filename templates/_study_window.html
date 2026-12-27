@@ -1,0 +1,96 @@
+{# Drop-in block for templates/planner.html.
+   Put   {% include "_study_window.html" %}   next to the exam-date field and delete the old
+   "daily hours" input. It adds: study from / to time + study hours per day, and sends them
+   (study_start, study_end, daily_hours) with the existing POST /api/syllabus/generate call. #}
+<div id="study-window" style="margin-top:16px;padding:16px;border-radius:14px;background:rgb(var(--c-primary) / .06);border:1px solid rgb(var(--c-primary) / .25)">
+  <div style="font-weight:700;color:rgb(var(--c-primary));margin-bottom:10px">When can you study?</div>
+  <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:12px">
+    <label style="display:flex;flex-direction:column;gap:6px;font-size:13px;color:rgb(var(--c-on-surface-variant))">Study from
+      <input id="sw-start" type="time" value="18:00" style="width:100%;box-sizing:border-box;padding:10px 12px;border-radius:10px;background:rgb(var(--c-surface-container-lowest));border:1px solid rgb(var(--c-outline) / .35);color:rgb(var(--c-on-surface))">
+    </label>
+    <label style="display:flex;flex-direction:column;gap:6px;font-size:13px;color:rgb(var(--c-on-surface-variant))">Study until
+      <input id="sw-end" type="time" value="22:00" style="width:100%;box-sizing:border-box;padding:10px 12px;border-radius:10px;background:rgb(var(--c-surface-container-lowest));border:1px solid rgb(var(--c-outline) / .35);color:rgb(var(--c-on-surface))">
+    </label>
+    <label style="display:flex;flex-direction:column;gap:6px;font-size:13px;color:rgb(var(--c-on-surface-variant))">Study hours per day
+      <input id="sw-hours" type="number" min="0.5" max="16" step="0.5" value="3" style="width:100%;box-sizing:border-box;padding:10px 12px;border-radius:10px;background:rgb(var(--c-surface-container-lowest));border:1px solid rgb(var(--c-outline) / .35);color:rgb(var(--c-on-surface))">
+    </label>
+  </div>
+  <div id="sw-hint" style="margin-top:10px;font-size:12px;color:rgb(var(--c-on-surface-variant))"></div>
+  <div id="sw-result" style="margin-top:10px;font-size:13px;color:rgb(var(--c-on-surface-variant))"></div>
+</div>
+<style>
+  /* Keep the injected study-window fields readable in both themes */
+  #study-window input:focus {
+    outline: none;
+    border-color: rgb(var(--c-primary)) !important;
+    box-shadow: 0 0 0 3px rgb(var(--c-primary) / .15);
+  }
+  #study-window input[type="number"] {
+    color-scheme: inherit;
+  }
+</style>
+<script>
+(function () {
+  var $ = function (id) { return document.getElementById(id); };
+
+  // Place the block right after the exam-date field and hide the old "hours per day" field
+  // (best effort: if the page has no date input the block stays at the bottom of the page).
+  (function place() {
+    var box = $("study-window"), date = document.querySelector('input[type="date"]');
+    if (date) {
+      var anchor = date.closest("label") || date.parentElement;
+      if (anchor && anchor.parentNode && !box.contains(anchor)) anchor.parentNode.insertBefore(box, anchor.nextSibling);
+    }
+    Array.prototype.forEach.call(document.querySelectorAll("input, select"), function (el) {
+      var tag = ((el.id || "") + " " + (el.name || "")).toLowerCase();
+      if (el.closest("#study-window") || tag.indexOf("hour") === -1) return;
+      var wrap = el.closest("label") || el.parentElement;
+      if (wrap && wrap.querySelectorAll("input, select, textarea").length === 1) wrap.style.display = "none";
+    });
+  })();
+  var KEY = "synora_study_window";
+  try { var saved = JSON.parse(localStorage.getItem(KEY) || "null");
+        if (saved) { $("sw-start").value = saved.s; $("sw-end").value = saved.e; $("sw-hours").value = saved.h; } } catch (e) {}
+
+  function mins(v) { var p = (v || "").split(":"); return p.length === 2 ? (+p[0]) * 60 + (+p[1]) : NaN; }
+  function hint() {
+    var w = mins($("sw-end").value) - mins($("sw-start").value), h = parseFloat($("sw-hours").value);
+    var el = $("sw-hint");
+    if (!(w > 0)) { el.style.color = "rgb(var(--c-error))"; el.textContent = "Study end time must be after the start time."; return false; }
+    el.style.color = "rgb(var(--c-on-surface-variant))";
+    var fit = Math.floor(w / 60 * 10) / 10;
+    el.textContent = "Your window is " + fit + " h long" + (h * 60 > w ? " - hours per day will be reduced to fit it." : ".") +
+                     " Short breaks are added between study blocks.";
+    return true;
+  }
+  ["sw-start", "sw-end", "sw-hours"].forEach(function (id) { $(id).addEventListener("input", hint); });
+  hint();
+
+  // Add the three fields to the existing generate request, whatever code makes it.
+  var origFetch = window.fetch;
+  window.fetch = function (input, init) {
+    var url = typeof input === "string" ? input : (input && input.url) || "";
+    if (url.indexOf("/api/syllabus/generate") !== -1 && init && init.body) {
+      if (!hint()) { return Promise.resolve(new Response(JSON.stringify({ error: "Study end time must be after the start time." }), { status: 400, headers: { "Content-Type": "application/json" } })); }
+      try {
+        var body = JSON.parse(init.body);
+        body.study_start = $("sw-start").value; body.study_end = $("sw-end").value;
+        body.daily_hours = parseFloat($("sw-hours").value) || 3;
+        init = Object.assign({}, init, { body: JSON.stringify(body) });
+        localStorage.setItem(KEY, JSON.stringify({ s: body.study_start, e: body.study_end, h: body.daily_hours }));
+      } catch (e) {}
+      return origFetch.call(this, input, init).then(function (res) {
+        res.clone().json().then(function (d) {
+          var out = $("sw-result");
+          if (d && d.saved) {
+            out.innerHTML = "Saved " + (d.tasks || []).length + " study sessions to your Tasks. <a href='/tasks' style='color:rgb(var(--c-tertiary))'>Open Tasks</a>" +
+              (d.warnings && d.warnings.length ? "<br><span style='color:rgb(var(--c-error))'>" + d.warnings.join("<br>") + "</span>" : "");
+          }
+        }).catch(function () {});
+        return res;
+      });
+    }
+    return origFetch.apply(this, arguments);
+  };
+})();
+</script>

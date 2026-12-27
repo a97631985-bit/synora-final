@@ -1,0 +1,10 @@
+Delete from your old project folder (Netlify / Render leftovers):
+  netlify.toml
+  _redirects  (and the whole netlify-site/ folder, its index/privacy/terms now live in public/)
+  render.yaml
+  Procfile
+  _env.example   -> replaced by .env.example
+  _gitignore     -> replaced by .gitignore
+  _python-version -> replaced by .python-version
+Also delete if present: OOS-AQUA/, wedding-orders-app/, pradeep-cards-site/ (other projects, not part of Synora).
+Do NOT commit vercel-env.txt to GitHub (it holds your secrets); paste it into Vercel instead.

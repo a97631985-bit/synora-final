@@ -1,12 +1,12 @@
 __pycache__/
 *.py[cod]
-*.pyo
 .env
+.env.*
+!.env.example
 .venv/
 venv/
-server.log
-server.err.log
+instance/
 *.log
 .DS_Store
 Thumbs.db
-instance/
+.vercel

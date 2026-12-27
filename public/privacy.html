@@ -2,6 +2,12 @@
 <html class="dark" lang="en">
 <head>
 <meta charset="utf-8">
+<link rel="icon" href="/favicon.ico" sizes="any">
+<link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<link rel="manifest" href="/site.webmanifest">
+<meta name="theme-color" content="#37483d">
+
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Privacy Policy - Synora AI</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -20,7 +26,7 @@
 </head>
 <body>
 <div class="wrap">
-  <a class="back" href="index.html">&larr; Back to Home</a>
+  <a class="back" href="/">&larr; Back to Home</a>
   <h1>Privacy Policy</h1>
   <p class="sub">Last updated: 2026</p>
   <p>Synora AI ("we", "us") provides an AI-powered adaptive study scheduler. This policy explains what data we collect and how we use it.</p>
@@ -37,10 +43,10 @@
   </ul>
 
   <h2>AI Processing</h2>
-  <p>Plan generation and quiz features call a third-party Gemini API using your task/subject data. Data is transmitted over HTTPS.
+  <p>Plan generation and quiz features send your syllabus text, subject and quiz prompts to Google's Gemini API to produce suggestions. Data is transmitted over HTTPS. Please do not paste sensitive personal information into syllabus or task fields.</p>
 
   <h2>Storage</h2>
-  <p>Your data is stored securely in our hosting provider's database. We do not sell your data. Sessions are kept in signed cookies; you are logged in by default as a guest until you create an account, and you can sign out or clear cookies to reset the guest session.</p>
+  <p>Your data is stored in a managed Postgres database. We do not sell your data. Sessions are kept in signed cookies that last up to 30 days. Until you create an account you use a private guest profile tied to your browser cookie; if you clear cookies before signing up, that guest data can no longer be reached. When you sign up, your guest tasks and plans are moved into your new account.</p>
 
   <h2>Contacts</h2>
   <p>For privacy questions please use the contact link on the site.</p>

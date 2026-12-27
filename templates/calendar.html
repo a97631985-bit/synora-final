@@ -2,6 +2,16 @@
 <html class="dark" lang="en">
 <head>
   {% include "head.html" %}
+  <style>
+    /* Phone-only calendar compaction — the desktop grid is untouched. */
+    @media (max-width: 767px) {
+      #calendarGrid > div { min-height: 58px !important; padding: 4px !important; }
+      #calendarGrid .cal-chips,
+      #calendarGrid .cal-hint { display: none !important; }
+      #calendarGrid .cal-count { font-size: 8px !important; line-height: 1.2; padding: 1px 3px !important; }
+      #calendarGrid .cal-day { font-size: 11px !important; }
+    }
+  </style>
 </head>
 <body class="bg-background text-on-surface antialiased min-h-screen selection:bg-primary-container selection:text-on-primary-container">
 <div class="ambient-bg"></div>
@@ -18,24 +28,24 @@
 
   <main class="flex-1 p-5 md:p-10 max-w-7xl mx-auto w-full pb-16">
     <!-- Month Navigation -->
-    <div class="flex items-center justify-between mb-6">
-      <div class="flex items-center gap-4">
-        <button id="prevMonth" class="w-10 h-10 rounded-full glass-panel flex items-center justify-center text-on-surface-variant hover:text-primary hover:border-primary/40 transition-all">
+    <div class="flex items-center justify-between gap-2 mb-6">
+      <div class="flex min-w-0 items-center gap-2 sm:gap-4">
+        <button id="prevMonth" class="w-9 h-9 sm:w-10 sm:h-10 shrink-0 rounded-full glass-panel flex items-center justify-center text-on-surface-variant hover:text-primary hover:border-primary/40 transition-all">
           <span class="material-symbols-outlined">chevron_left</span>
         </button>
-        <h2 id="monthLabel" class="text-2xl font-bold tracking-[-0.02em]"></h2>
-        <button id="nextMonth" class="w-10 h-10 rounded-full glass-panel flex items-center justify-center text-on-surface-variant hover:text-primary hover:border-primary/40 transition-all">
+        <h2 id="monthLabel" class="truncate whitespace-nowrap text-lg sm:text-2xl font-bold tracking-[-0.02em]"></h2>
+        <button id="nextMonth" class="w-9 h-9 sm:w-10 sm:h-10 shrink-0 rounded-full glass-panel flex items-center justify-center text-on-surface-variant hover:text-primary hover:border-primary/40 transition-all">
           <span class="material-symbols-outlined">chevron_right</span>
         </button>
       </div>
-      <button id="todayBtn" class="px-4 py-2 rounded-full glass-panel text-sm font-semibold text-on-surface-variant hover:text-primary hover:border-primary/40 transition-all">Today</button>
+      <button id="todayBtn" class="shrink-0 px-3 sm:px-4 py-2 rounded-full glass-panel text-xs sm:text-sm font-semibold text-on-surface-variant hover:text-primary hover:border-primary/40 transition-all">Today</button>
     </div>
 
     <!-- Calendar Grid -->
     <div class="glass-strong rounded-3xl overflow-hidden">
       <div class="grid grid-cols-7 border-b border-white/10 bg-surface-container-low/40">
         {% for d in ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"] %}
-        <div class="py-3 text-center text-xs font-semibold uppercase tracking-wider text-on-surface-variant">{{ d }}</div>
+        <div class="py-2 sm:py-3 text-center text-[10px] sm:text-xs font-semibold uppercase tracking-wider text-on-surface-variant">{{ d }}</div>
         {% endfor %}
       </div>
       <div id="calendarGrid" class="grid grid-cols-7">
@@ -186,8 +196,8 @@ function renderCalendar() {
   var cells = "";
   for (var i = 0; i < startOffset; i++) {
     var prev = new Date(viewDate.getFullYear(), viewDate.getMonth(), -startOffset + i + 1);
-    cells += '<div class="min-h-[96px] border border-white/5 bg-surface-container-lowest/40 p-2 opacity-40">'
-      + '<span class="text-xs text-on-surface-variant font-semibold">' + prev.getDate() + '</span></div>';
+    cells += '<div class="cal-cell min-h-[96px] border border-white/5 bg-surface-container-lowest/40 p-2 opacity-40">'
+      + '<span class="cal-day text-xs text-on-surface-variant font-semibold">' + prev.getDate() + '</span></div>';
   }
 
   for (var d = 1; d <= daysInMonth; d++) {
@@ -197,18 +207,18 @@ function renderCalendar() {
     var dayTasks = tasksOn(key);
     var doneCount = dayTasks.filter(function(t){ return t.completed; }).length;
     var chips = dayTasks.length
-      ? '<div class="mt-1.5 space-y-1">' + dayTasks.slice(0, 3).map(taskChip).join("")
+      ? '<div class="cal-chips mt-1.5 space-y-1">' + dayTasks.slice(0, 3).map(taskChip).join("")
         + (dayTasks.length > 3 ? '<div class="text-[10px] text-on-surface-variant font-semibold px-1">+' + (dayTasks.length - 3) + ' more</div>' : "")
         + '</div>'
-      : '<div class="text-[10px] text-on-surface-variant mt-2 px-1 italic">Click to plan</div>';
-    cells += '<div onclick="openDayModal(\'' + key + '\')" class="min-h-[96px] border p-2 cursor-pointer transition-all hover:bg-surface-container-low/60 hover:border-primary/30 '
+      : '<div class="cal-hint text-[10px] text-on-surface-variant mt-2 px-1 italic">Click to plan</div>';
+    cells += '<div onclick="openDayModal(\'' + key + '\')" class="cal-cell min-h-[96px] border p-2 cursor-pointer transition-all hover:bg-surface-container-low/60 hover:border-primary/30 '
       + (isSelected ? "bg-primary-container/40 shadow-[inset_0_0_0_2px_rgba(154,211,182,0.7)]"
         : isToday ? "bg-primary-container/20 shadow-[inset_0_0_0_1px_rgba(154,211,182,0.5)]"
         : "bg-surface-container-low/20 border-white/5")
       + '">'
       + '<div class="flex items-center justify-between">'
-      + '<span class="text-xs font-semibold ' + (isToday ? "text-primary" : "text-on-surface") + '">' + d + '</span>'
-      + (dayTasks.length ? '<span class="text-[9px] font-bold text-primary bg-primary/15 rounded-full px-1.5 py-0.5">' + doneCount + '/' + dayTasks.length + '</span>' : '')
+      + '<span class="cal-day text-xs font-semibold ' + (isToday ? "text-primary" : "text-on-surface") + '">' + d + '</span>'
+      + (dayTasks.length ? '<span class="cal-count text-[9px] font-bold text-primary bg-primary/15 rounded-full px-1.5 py-0.5">' + doneCount + '/' + dayTasks.length + '</span>' : '')
       + '</div>'
       + chips
       + '</div>';

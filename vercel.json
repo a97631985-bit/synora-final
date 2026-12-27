@@ -3,7 +3,8 @@
   "functions": {
     "app.py": {
       "maxDuration": 60,
-      "excludeFiles": "{netlify-site/**,OOS-AQUA/**,wedding-orders-app/**,pradeep-cards-site/**,instance/**,__pycache__/**,test*.*,*.pyc}"
+      "includeFiles": "{templates,static,public}/**",
+      "excludeFiles": "{instance,__pycache__,.git,.venv,venv}/**"
     }
   }
 }
