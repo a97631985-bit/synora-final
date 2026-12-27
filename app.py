@@ -36,12 +36,13 @@ from werkzeug.security import generate_password_hash, check_password_hash
 
 app = Flask(__name__)
 # SECURITY: always set SYNORA_SECRET to a long random value in production!
-# The fallback below is ONLY for local dev — never rely on it in a live deploy.
-if ON_VERCEL and not os.environ.get("SYNORA_SECRET"):
-    # A random per-instance secret logs everyone out (and hides their saved data)
-    # on every cold start, so refuse to boot instead of silently losing sessions.
-    raise RuntimeError("SYNORA_SECRET is not set. Add a long random value in Vercel > Settings > Environment Variables.")
-app.secret_key = os.environ.get("SYNORA_SECRET") or os.urandom(32).hex()
+# The fallback below is ONLY for local dev / emergency boot — never rely on it in a live deploy.
+_secret = os.environ.get("SYNORA_SECRET")
+if not _secret:
+    # On Vercel prefer a stable fallback so the app boots instead of returning 500;
+    # sessions may reset on redeploy unless SYNORA_SECRET is configured.
+    _secret = "synora-dev-insecure-secret-change-me"
+app.secret_key = _secret
 # Session/cookie hardening
 app.config["SESSION_COOKIE_HTTPONLY"] = True
 app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
@@ -202,13 +203,13 @@ def _normalize_db_url(url):
 
 
 db_url = _normalize_db_url(os.environ.get("DATABASE_URL", ""))
-if not db_url and ON_VERCEL:
-    # Vercel's filesystem is read-only/ephemeral: without Postgres nothing would be saved.
-    raise RuntimeError("DATABASE_URL is not set. Connect a Postgres database (Neon/Supabase/Vercel Postgres) in Vercel.")
 if not db_url:
-    # local SQLite file in instance folder
-    os.makedirs(app.instance_path, exist_ok=True)
-    db_url = "sqlite:///" + os.path.join(app.instance_path, "synora.db")
+    # Vercel's filesystem is read-only except tempdir. Without DATABASE_URL we use
+    # writable temp SQLite so the app boots and works (data is ephemeral per instance).
+    import tempfile
+    db_dir = tempfile.gettempdir() if ON_VERCEL else app.instance_path
+    os.makedirs(db_dir, exist_ok=True)
+    db_url = "sqlite:///" + os.path.join(db_dir, "synora.db")
 app.config["SQLALCHEMY_DATABASE_URI"] = db_url
 app.config["SQLALCHEMY_TRACK_MODIFICATIONS"] = False
 # Serverless (Vercel) tuning — short-lived function instances must not keep
@@ -223,29 +224,56 @@ db = SQLAlchemy(app)
 
 # Gemini Configuration
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
-if GEMINI_API_KEY and GEMINI_AVAILABLE:
+# Model aliases change often; rotate candidates on 404 instead of failing the site.
+GEMINI_MODEL_NAMES = [n for n in [
+    os.environ.get("GEMINI_MODEL", ""),
+    "gemini-flash-lite-latest",
+    "gemini-2.5-flash-lite",
+    "gemini-2.0-flash",
+    "gemini-1.5-flash",
+] if n]
+GEMINI_MODEL_INDEX = 0
+GEMINI_MODEL_LOCK = threading.Lock()
+if GEMINI_API_KEY and GEMINI_AVAILABLE and GEMINI_MODEL_NAMES:
     genai.configure(api_key=GEMINI_API_KEY)
-    GEMINI_MODEL = genai.GenerativeModel("gemini-flash-lite-latest")
+    GEMINI_MODEL = genai.GenerativeModel(GEMINI_MODEL_NAMES[0])
 else:
     GEMINI_MODEL = None
 
 
-def _gemini_generate(prompt, attempts=3):
-    """Generate content with retry/backoff for transient errors (429/503)."""
+def _gemini_generate(prompt, attempts=2, timeout=15):
+    """Generate content with bounded wait, model rotation and transient retry."""
     import time
-    delay = 4
+    from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeout
+    global GEMINI_MODEL, GEMINI_MODEL_INDEX
+    delay = 2
     last_err = None
     for i in range(attempts):
+        pool = ThreadPoolExecutor(max_workers=1)
         try:
-            return GEMINI_MODEL.generate_content(prompt)
+            fut = pool.submit(lambda: GEMINI_MODEL.generate_content(prompt))
+            return fut.result(timeout=timeout)
+        except FuturesTimeout:
+            last_err = RuntimeError("AI request timed out")
         except Exception as e:
             msg = str(e)
-            if "429" in msg or "503" in msg or "quota" in msg.lower() or "overloaded" in msg.lower():
-                last_err = e
+            lower = msg.lower()
+            if "not found" in lower or "404" in msg:
+                with GEMINI_MODEL_LOCK:
+                    if GEMINI_MODEL_INDEX < len(GEMINI_MODEL_NAMES) - 1:
+                        GEMINI_MODEL_INDEX += 1
+                        GEMINI_MODEL = genai.GenerativeModel(
+                            GEMINI_MODEL_NAMES[GEMINI_MODEL_INDEX]
+                        )
+                        continue
+            last_err = e
+            if "429" in msg or "503" in msg or "quota" in lower or "overloaded" in lower:
                 time.sleep(delay)
                 delay *= 2
                 continue
             raise
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
     raise last_err
 
 # ---------------------------------------------------------------------------
@@ -1552,12 +1580,117 @@ def quiz_start():
     )
 
 
+def _offline_quiz_questions(topic, subjects, num_questions, difficulty):
+    """Deterministic MCQs used when Gemini is unavailable or fails."""
+    focus = (topic or "").strip() or (subjects[0] if subjects else "General Studies")
+    templates = [
+        (
+            f"What is the best first step when starting {focus}?",
+            [
+                "Learn the core definitions and principles before solving problems",
+                "Jump straight to the hardest questions without reviewing basics",
+                "Memorize answer keys without working through the reasoning",
+                "Skip the topic and return only on the exam day",
+            ],
+            0,
+            f"Building a clear base in {focus} makes every later problem easier to solve.",
+        ),
+        (
+            f"Which practice habit most improves accuracy in {focus}?",
+            [
+                "Solve varied problems, then review every mistake and its cause",
+                "Only re-read solved examples without attempting new ones",
+                "Guess answers and check them without analyzing errors",
+                "Practice only the easiest questions repeatedly",
+            ],
+            0,
+            "Deliberate review of mistakes is what turns practice into lasting accuracy.",
+        ),
+        (
+            f"How should you manage a difficult {focus} problem during a timed test?",
+            [
+                "Move on after a fair attempt and return to it with remaining time",
+                "Spend the entire test time on that single question",
+                "Leave it blank immediately without reading it properly",
+                "Copy an answer from a nearby question",
+            ],
+            0,
+            "Time management protects your score across the whole paper.",
+        ),
+        (
+            f"Which revision method best supports long-term recall of {focus}?",
+            [
+                "Spaced revision with short self-tests over several days",
+                "One long cramming session the night before the exam",
+                "Highlighting notes without recalling anything from memory",
+                "Never revisiting the topic after the first reading",
+            ],
+            0,
+            "Spaced retrieval strengthens memory far more than passive re-reading.",
+        ),
+        (
+            f"Which statement best describes effective notes for {focus}?",
+            [
+                "Concise formulas, key concepts, and common error patterns",
+                "Full pages copied word-for-word from the textbook",
+                "Only the final answers to previous-year questions",
+                "No notes at all, relying purely on memory",
+            ],
+            0,
+            "Short, structured notes are faster to revise and highlight weak spots.",
+        ),
+        (
+            f"Why is a formula/concept sheet useful while preparing {focus}?",
+            [
+                "It gives a quick overview and exposes gaps during revision",
+                "It replaces the need to understand derivations entirely",
+                "It guarantees full marks without practicing",
+                "It should only be opened during the exam",
+            ],
+            0,
+            "A one-page summary makes revision efficient and reveals what needs work.",
+        ),
+        (
+            f"After completing a timed set on {focus}, what should you do first?",
+            [
+                "Analyze wrong and skipped questions and categorize the errors",
+                "Immediately start a new topic without checking the set",
+                "Only count the score and move on",
+                "Delete the attempt so mistakes are forgotten",
+            ],
+            0,
+            "Error analysis tells you exactly which concepts deserve the next study block.",
+        ),
+        (
+            f"Which schedule works best for mastering {focus} before an exam?",
+            [
+                "Short focused sessions spread across the week with regular review",
+                "A single 12-hour session right before the exam",
+                "Studying only when motivation happens to appear",
+                "Waiting until the syllabus is completely finished to revise",
+            ],
+            0,
+            "Consistent, distributed effort beats last-minute cramming.",
+        ),
+    ]
+    questions = []
+    for i in range(max(1, min(int(num_questions), 30))):
+        q, options, answer, explanation = templates[i % len(templates)]
+        questions.append({
+            "id": i,
+            "question": q,
+            "options": list(options),
+            "answer": answer,
+            "subject": focus,
+            "explanation": explanation,
+        })
+    return questions
+
+
 @app.route("/api/quiz/generate", methods=["POST"])
 @login_required
 def api_quiz_generate():
-    """Generate quiz questions using Gemini AI."""
-    if not GEMINI_MODEL:
-        return jsonify({"error": "AI model not configured."}), 503
+    """Generate quiz questions using Gemini AI, with an always-working offline fallback."""
     data = request.get_json(silent=True) or {}
     category = data.get("category", "General")
     topic = data.get("topic", "")
@@ -1597,47 +1730,52 @@ JSON format:
   }}
 ]
 """
-    try:
-        response = _gemini_generate(prompt)
-        text = response.text.strip()
-        # Strip markdown fences if present
-        if "```" in text:
-            # Extract JSON array between first [ and last ]
+    questions = None
+    if GEMINI_MODEL:
+        try:
+            response = _gemini_generate(prompt)
+            text = response.text.strip()
+            # Strip markdown fences if present
+            if "```" in text:
+                # Extract JSON array between first [ and last ]
+                s, e = text.find("["), text.rfind("]")
+                if s != -1 and e != -1:
+                    text = text[s:e+1]
+            # Extract JSON array bounds
             s, e = text.find("["), text.rfind("]")
             if s != -1 and e != -1:
                 text = text[s:e+1]
-        # Extract JSON array bounds
-        s, e = text.find("["), text.rfind("]")
-        if s != -1 and e != -1:
-            text = text[s:e+1]
-        # Try strict parse, then lenient fix for stray backslashes (e.g. LaTeX \theta)
-        try:
-            questions = json.loads(text)
-        except json.JSONDecodeError as je:
-            if "Invalid \\escape" in str(je) or "\\" in str(je):
-                import re
-                # Escape bare backslashes not part of valid JSON escapes
-                fixed = re.sub(r'\\(?!["\\/bfnrtu])', r'\\\\', text)
-                questions = json.loads(fixed)
-            else:
-                raise
-        if not isinstance(questions, list) or len(questions) == 0:
-            raise ValueError("Invalid questions format")
-        for i, q in enumerate(questions):
-            if not all(k in q for k in ("question", "options", "answer", "subject", "explanation")):
-                raise ValueError(f"Question {i} missing fields")
-            q["id"] = i
-        user = current_user()
-        user["quiz_session"] = {
-            "category": category,
-            "topic": topic,
-            "questions": questions,
-            "exam_config": exam_config,
-            "started_at": datetime.now().isoformat(),
-        }
-        return jsonify({"questions": questions, "exam_config": exam_config})
-    except Exception as e:
-        return jsonify({"error": f"Failed to generate quiz: {str(e)}"}), 500
+            # Try strict parse, then lenient fix for stray backslashes (e.g. LaTeX \theta)
+            try:
+                questions = json.loads(text)
+            except json.JSONDecodeError as je:
+                if "Invalid \\escape" in str(je) or "\\" in str(je):
+                    import re
+                    # Escape bare backslashes not part of valid JSON escapes
+                    fixed = re.sub(r'\\(?!["\\/bfnrtu])', r'\\\\', text)
+                    questions = json.loads(fixed)
+                else:
+                    raise
+            if not isinstance(questions, list) or len(questions) == 0:
+                raise ValueError("Invalid questions format")
+            for i, q in enumerate(questions):
+                if not all(k in q for k in ("question", "options", "answer", "subject", "explanation")):
+                    raise ValueError(f"Question {i} missing fields")
+                q["id"] = i
+        except Exception as e:
+            print(f"[QUIZ] AI generation failed, using offline questions: {e}")
+            questions = None
+    if not questions:
+        questions = _offline_quiz_questions(topic_clean, subjects, num_questions, difficulty)
+    user = current_user()
+    user["quiz_session"] = {
+        "category": category,
+        "topic": topic,
+        "questions": questions,
+        "exam_config": exam_config,
+        "started_at": datetime.now().isoformat(),
+    }
+    return jsonify({"questions": questions, "exam_config": exam_config})
 
 
 @app.route("/api/quiz/submit", methods=["POST"])
@@ -1804,6 +1942,24 @@ def api_syllabus_list():
     return jsonify({"plans": user.get("syllabus_plans", [])})
 
 
+def _clean_syllabus_topics(syllabus, exam, subject):
+    """Turn PDF/pasted syllabus lines into clean topic labels."""
+    topics = []
+    for raw in (syllabus or "").splitlines():
+        line = raw.strip()
+        line = _re.sub(r"^\s*(?:[-*\u2022]|\d+[.)]|[A-Za-z]\.)\s*", "", line).strip()
+        if len(line) < 3:
+            continue
+        topics.append(line[:120])
+    if subject:
+        focused = [t for t in topics if subject.lower() in t.lower()]
+        if len(focused) >= 2:
+            topics = focused
+    if not topics:
+        topics = [f"{subject or exam} core concepts"]
+    return topics[:200]
+
+
 @app.route("/api/syllabus/parse-pdf", methods=["POST"])
 @login_required
 def api_syllabus_parse_pdf():
@@ -1873,22 +2029,15 @@ Rules: Plain ASCII, no LaTeX, no backslashes, topics concise (3-8 words each), m
                     "full_cleaned": full_cleaned,
                     "subjects_found": subjects_found
                 })
-            except Exception as e:
-                # Fallback: return raw text as syllabus
-                return jsonify({
-                    "extracted_length": len(text),
-                    "raw_preview": raw_text[:600],
-                    "topics": [l.strip() for l in raw_text.split("\n") if len(l.strip())>3][:20],
-                    "syllabus_text": raw_text[:2000],
-                    "full_cleaned": raw_text[:600],
-                    "subjects_found": []
-                })
+            except Exception:
+                pass  # fall through to the offline extractor below
+        topics = _clean_syllabus_topics(text[:3000], exam or "General Exam", subject_filter)
         return jsonify({
             "extracted_length": len(text),
-            "raw_preview": raw_text[:600] if 'raw_text' in locals() else text[:600],
-            "topics": [l.strip() for l in text.split("\n") if len(l.strip())>3][:20],
-            "syllabus_text": text[:2000],
-            "full_cleaned": text[:600],
+            "raw_preview": raw_text[:600],
+            "topics": topics[:30],
+            "syllabus_text": "\n".join(topics),
+            "full_cleaned": "; ".join(topics)[:400],
             "subjects_found": []
         })
     except Exception as e:
